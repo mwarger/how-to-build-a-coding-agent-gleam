@@ -1,42 +1,100 @@
 import envoy
+import gleam/dynamic/decode
 import gleam/http
 import gleam/http/request
 import gleam/httpc
 import gleam/io
 import gleam/json
 import gleam/list
-import gleam/dynamic/decode
 import gleam/result
 import gleam/string
+import simplifile
 
 // --- Types ---
 
-/// The role of a message sender. The API expects "user" or "assistant".
-pub type Role {
-  User
-  Assistant
-}
-
-fn role_to_string(role: Role) -> String {
-  case role {
-    User -> "user"
-    Assistant -> "assistant"
-  }
+/// A tool result to send back to Claude.
+pub type ToolResult {
+  ToolResult(tool_use_id: String, content: String, is_error: Bool)
 }
 
 /// A message in the conversation.
 pub type Message {
-  Message(role: Role, content: String)
+  UserMessage(content: String)
+  AssistantMessage(content: List(ContentBlock))
+  ToolResultMessage(results: List(ToolResult))
 }
 
 /// A content block in Claude's response.
 pub type ContentBlock {
   TextBlock(text: String)
+  ToolUseBlock(id: String, name: String, input: String)
+}
+
+/// A tool that Claude can request to use.
+pub type ToolDefinition {
+  ToolDefinition(
+    name: String,
+    description: String,
+    input_schema: json.Json,
+    execute: fn(String) -> Result(String, String),
+  )
 }
 
 /// Claude's response from the Messages API.
 pub type ApiResponse {
-  ApiResponse(content: List(ContentBlock))
+  ApiResponse(content: List(ContentBlock), stop_reason: String)
+}
+
+// --- JSON Serialization ---
+
+fn message_to_json(message: Message) -> json.Json {
+  case message {
+    UserMessage(content) ->
+      json.object([
+        #("role", json.string("user")),
+        #("content", json.string(content)),
+      ])
+
+    AssistantMessage(blocks) ->
+      json.object([
+        #("role", json.string("assistant")),
+        #(
+          "content",
+          json.array(blocks, fn(block) {
+            case block {
+              TextBlock(text) ->
+                json.object([
+                  #("type", json.string("text")),
+                  #("text", json.string(text)),
+                ])
+              ToolUseBlock(id, name, input) ->
+                json.object([
+                  #("type", json.string("tool_use")),
+                  #("id", json.string(id)),
+                  #("name", json.string(name)),
+                  #("input", raw_json(input)),
+                ])
+            }
+          }),
+        ),
+      ])
+
+    ToolResultMessage(results) ->
+      json.object([
+        #("role", json.string("user")),
+        #(
+          "content",
+          json.array(results, fn(r) {
+            json.object([
+              #("type", json.string("tool_result")),
+              #("tool_use_id", json.string(r.tool_use_id)),
+              #("content", json.string(r.content)),
+              #("is_error", json.bool(r.is_error)),
+            ])
+          }),
+        ),
+      ])
+  }
 }
 
 // --- FFI ---
@@ -44,6 +102,14 @@ pub type ApiResponse {
 /// Read a line from stdin. Returns Ok(String) or Error(Nil) on EOF.
 @external(erlang, "coding_agent_ffi", "get_line")
 fn get_line(prompt: String) -> Result(String, Nil)
+
+/// Encode a Dynamic value back to a JSON string.
+@external(erlang, "coding_agent_ffi", "json_encode")
+fn dynamic_to_json_string(value: decode.Dynamic) -> String
+
+/// Treat a pre-encoded JSON string as a Json value (no re-encoding).
+@external(erlang, "coding_agent_ffi", "raw_json")
+fn raw_json(value: String) -> json.Json
 
 // --- Main ---
 
@@ -57,44 +123,32 @@ pub fn main() -> Nil {
     }
   }
 
+  let tools = [read_file_tool()]
+
   io.println("Chat with Claude (use 'ctrl-c' to quit)")
 
   // Start the chat loop with an empty conversation
-  chat_loop(api_key, [])
+  chat_loop(api_key, tools, [])
 }
 
 // --- Chat Loop ---
 
-/// The main event loop. This is the "heartbeat" of the agent.
-/// It reads user input, sends the conversation to Claude, and repeats.
-fn chat_loop(api_key: String, conversation: List(Message)) -> Nil {
-  // Print prompt and read user input
+/// The outer loop: reads user input, kicks off agent processing.
+fn chat_loop(
+  api_key: String,
+  tools: List(ToolDefinition),
+  conversation: List(Message),
+) -> Nil {
   io.print("\u{001b}[94mYou\u{001b}[0m: ")
   case get_line("") {
     Ok(input) -> {
       let user_input = string.trim(input)
-
-      // Skip empty messages
       case user_input {
-        "" -> chat_loop(api_key, conversation)
+        "" -> chat_loop(api_key, tools, conversation)
         _ -> {
-          // Prepend user message (O(1) — we reverse when sending to API)
-          let conversation = [Message(User, user_input), ..conversation]
-
-          // Send to Claude and get response
-          case run_inference(api_key, conversation) {
-            Ok(response) -> {
-              // Extract text from response and display it
-              let assistant_text = extract_text(response)
-              io.println("\u{001b}[93mClaude\u{001b}[0m: " <> assistant_text)
-
-              // Prepend assistant response and continue
-              let conversation = [
-                Message(Assistant, assistant_text),
-                ..conversation
-              ]
-              chat_loop(api_key, conversation)
-            }
+          let conversation = [UserMessage(user_input), ..conversation]
+          case agent_loop(api_key, tools, conversation) {
+            Ok(conversation) -> chat_loop(api_key, tools, conversation)
             Error(err) -> {
               io.println("Error: " <> err)
               Nil
@@ -110,24 +164,152 @@ fn chat_loop(api_key: String, conversation: List(Message)) -> Nil {
   }
 }
 
+/// The inner loop: calls Claude, processes tool use, repeats until done.
+fn agent_loop(
+  api_key: String,
+  tools: List(ToolDefinition),
+  conversation: List(Message),
+) -> Result(List(Message), String) {
+  use response <- result.try(run_inference(api_key, tools, conversation))
+
+  // Print any text blocks
+  let assistant_text = extract_text(response)
+  case assistant_text {
+    "" -> Nil
+    text -> io.println("\u{001b}[93mClaude\u{001b}[0m: " <> text)
+  }
+
+  // Add assistant response to conversation
+  let conversation = [AssistantMessage(response.content), ..conversation]
+
+  // Check if Claude wants to use tools
+  case response.stop_reason {
+    "tool_use" -> {
+      // Execute all tool calls and collect results
+      let tool_results = execute_tool_calls(response.content, tools)
+
+      // Print tool activity
+      list.each(tool_results, fn(r) {
+        case r.is_error {
+          True -> io.println("\u{001b}[91mtool error\u{001b}[0m: " <> r.content)
+          False ->
+            io.println(
+              "\u{001b}[92mtool result\u{001b}[0m: "
+              <> string.slice(r.content, 0, 200),
+            )
+        }
+      })
+
+      // Add tool results to conversation and loop again
+      let conversation = [ToolResultMessage(tool_results), ..conversation]
+      agent_loop(api_key, tools, conversation)
+    }
+    // "end_turn" or anything else — we're done
+    _ -> Ok(conversation)
+  }
+}
+
+// --- Tools ---
+
+fn read_file_tool() -> ToolDefinition {
+  ToolDefinition(
+    name: "read_file",
+    description: "Read the contents of a given relative file path. Use this when you want to see what's inside a file. Do not use this with directory names.",
+    input_schema: json.object([
+      #("type", json.string("object")),
+      #(
+        "properties",
+        json.object([
+          #(
+            "path",
+            json.object([
+              #("type", json.string("string")),
+              #(
+                "description",
+                json.string(
+                  "The relative path of a file in the working directory.",
+                ),
+              ),
+            ]),
+          ),
+        ]),
+      ),
+      #("required", json.array(["path"], json.string)),
+    ]),
+    execute: fn(input) {
+      let path_decoder = {
+        use path <- decode.field("path", decode.string)
+        decode.success(path)
+      }
+
+      use path <- result.try(
+        json.parse(input, path_decoder)
+        |> result.map_error(fn(_) {
+          "Failed to decode path from input: " <> input
+        }),
+      )
+
+      simplifile.read(path)
+      |> result.map_error(fn(_) { "Failed to read file: " <> path })
+    },
+  )
+}
+
+// --- Tool Execution ---
+
+/// Find all tool_use blocks in a response and execute the matching tools.
+fn execute_tool_calls(
+  content: List(ContentBlock),
+  tools: List(ToolDefinition),
+) -> List(ToolResult) {
+  content
+  |> list.filter_map(fn(block) {
+    case block {
+      ToolUseBlock(id, name, input) -> {
+        io.println(
+          "\u{001b}[96mtool\u{001b}[0m: " <> name <> "(" <> input <> ")",
+        )
+
+        // Find the tool by name
+        let result = case list.find(tools, fn(t) { t.name == name }) {
+          Ok(tool) -> tool.execute(input)
+          Error(_) -> Error("tool '" <> name <> "' not found")
+        }
+
+        // Convert to ToolResult
+        let tool_result = case result {
+          Ok(output) -> ToolResult(id, output, False)
+          Error(err) -> ToolResult(id, err, True)
+        }
+
+        Ok(tool_result)
+      }
+      _ -> Error(Nil)
+    }
+  })
+}
+
 // --- API Call ---
 
 /// Send the conversation to Claude's Messages API and get a response.
 fn run_inference(
   api_key: String,
+  tools: List(ToolDefinition),
   conversation: List(Message),
 ) -> Result(ApiResponse, String) {
   // Build the request body as JSON
   let body =
     json.object([
       #("model", json.string("claude-sonnet-4-20250514")),
-      #("max_tokens", json.int(1024)),
+      #("max_tokens", json.int(4096)),
+      #("messages", json.array(list.reverse(conversation), message_to_json)),
       #(
-        "messages",
-        json.array(list.reverse(conversation), fn(msg) {
+        "tools",
+        json.array(tools, fn(tool) {
           json.object([
-            #("role", json.string(role_to_string(msg.role))),
-            #("content", json.string(msg.content)),
+            #("name", json.string(tool.name)),
+            #("description", json.string(tool.description)),
+            #("input_schema", tool.input_schema),
           ])
         }),
       ),
@@ -135,8 +317,7 @@ fn run_inference(
     |> json.to_string
 
   // Build the HTTP request
-  let assert Ok(base_req) =
-    request.to("https://api.anthropic.com/v1/messages")
+  let assert Ok(base_req) = request.to("https://api.anthropic.com/v1/messages")
 
   let req =
     base_req
@@ -169,13 +350,29 @@ fn run_inference(
 /// Parse Claude's JSON response into our ApiResponse type.
 fn parse_response(body: String) -> Result(ApiResponse, String) {
   let content_block_decoder = {
-    use text <- decode.field("text", decode.string)
-    decode.success(TextBlock(text))
+    use variant <- decode.field("type", decode.string)
+    case variant {
+      "text" -> {
+        use text <- decode.field("text", decode.string)
+        decode.success(TextBlock(text))
+      }
+      "tool_use" -> {
+        use id <- decode.field("id", decode.string)
+        use name <- decode.field("name", decode.string)
+        use input <- decode.field("input", decode.dynamic)
+        decode.success(ToolUseBlock(id, name, dynamic_to_json_string(input)))
+      }
+      _ -> {
+        use text <- decode.field("text", decode.string)
+        decode.success(TextBlock(text))
+      }
+    }
   }
 
   let response_decoder = {
     use content <- decode.field("content", decode.list(content_block_decoder))
-    decode.success(ApiResponse(content))
+    use stop_reason <- decode.field("stop_reason", decode.string)
+    decode.success(ApiResponse(content, stop_reason))
   }
 
   json.parse(body, response_decoder)
@@ -188,6 +385,7 @@ fn extract_text(response: ApiResponse) -> String {
   |> list.map(fn(block) {
     case block {
       TextBlock(text) -> text
+      ToolUseBlock(_, _, _) -> ""
     }
   })
   |> string.join("\n")
