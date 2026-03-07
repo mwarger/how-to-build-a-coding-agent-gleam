@@ -123,7 +123,7 @@ pub fn main() -> Nil {
     }
   }
 
-  let tools = [read_file_tool()]
+  let tools = [read_file_tool(), list_files_tool()]
 
   io.println("Chat with Claude (use 'ctrl-c' to quit)")
 
@@ -251,6 +251,49 @@ fn read_file_tool() -> ToolDefinition {
 
       simplifile.read(path)
       |> result.map_error(fn(_) { "Failed to read file: " <> path })
+    },
+  )
+}
+
+fn list_files_tool() -> ToolDefinition {
+  ToolDefinition(
+    name: "list_files",
+    description: "List files and directories at a given path. If no path is provided, lists files in the current directory.",
+    input_schema: json.object([
+      #("type", json.string("object")),
+      #(
+        "properties",
+        json.object([
+          #(
+            "path",
+            json.object([
+              #("type", json.string("string")),
+              #(
+                "description",
+                json.string(
+                  "Optional relative path to list files from. Defaults to current directory if not provided.",
+                ),
+              ),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+    execute: fn(input) {
+      let path_decoder = {
+        use path <- decode.field("path", decode.string)
+        decode.success(path)
+      }
+
+      // Default to current directory if path is missing
+      let path = case json.parse(input, path_decoder) {
+        Ok(p) -> p
+        Error(_) -> "."
+      }
+
+      simplifile.read_directory(path)
+      |> result.map(fn(files) { string.join(files, "\n") })
+      |> result.map_error(fn(_) { "Failed to list directory: " <> path })
     },
   )
 }
