@@ -78,9 +78,8 @@ fn chat_loop(api_key: String, conversation: List(Message)) -> Nil {
       case user_input {
         "" -> chat_loop(api_key, conversation)
         _ -> {
-          // Add user message to conversation
-          let conversation =
-            list.append(conversation, [Message(User, user_input)])
+          // Prepend user message (O(1) — we reverse when sending to API)
+          let conversation = [Message(User, user_input), ..conversation]
 
           // Send to Claude and get response
           case run_inference(api_key, conversation) {
@@ -89,11 +88,11 @@ fn chat_loop(api_key: String, conversation: List(Message)) -> Nil {
               let assistant_text = extract_text(response)
               io.println("\u{001b}[93mClaude\u{001b}[0m: " <> assistant_text)
 
-              // Add assistant response to conversation and continue
-              let conversation =
-                list.append(conversation, [
-                  Message(Assistant, assistant_text),
-                ])
+              // Prepend assistant response and continue
+              let conversation = [
+                Message(Assistant, assistant_text),
+                ..conversation
+              ]
               chat_loop(api_key, conversation)
             }
             Error(err) -> {
@@ -125,7 +124,7 @@ fn run_inference(
       #("max_tokens", json.int(1024)),
       #(
         "messages",
-        json.array(conversation, fn(msg) {
+        json.array(list.reverse(conversation), fn(msg) {
           json.object([
             #("role", json.string(role_to_string(msg.role))),
             #("content", json.string(msg.content)),
