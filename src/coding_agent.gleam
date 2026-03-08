@@ -111,6 +111,10 @@ fn dynamic_to_json_string(value: decode.Dynamic) -> String
 @external(erlang, "coding_agent_ffi", "raw_json")
 fn raw_json(value: String) -> json.Json
 
+/// Run a shell command. Returns Ok(output) or Error(output) on non-zero exit.
+@external(erlang, "coding_agent_ffi", "run_command")
+fn run_command(command: String) -> Result(String, String)
+
 // --- Main ---
 
 pub fn main() -> Nil {
@@ -123,7 +127,7 @@ pub fn main() -> Nil {
     }
   }
 
-  let tools = [read_file_tool(), list_files_tool()]
+  let tools = [read_file_tool(), list_files_tool(), bash_tool()]
 
   io.println("Chat with Claude (use 'ctrl-c' to quit)")
 
@@ -294,6 +298,44 @@ fn list_files_tool() -> ToolDefinition {
       simplifile.read_directory(path)
       |> result.map(fn(files) { string.join(files, "\n") })
       |> result.map_error(fn(_) { "Failed to list directory: " <> path })
+    },
+  )
+}
+
+fn bash_tool() -> ToolDefinition {
+  ToolDefinition(
+    name: "bash",
+    description: "Execute a bash command and return its output. Use this to run shell commands, check system state, run tests, or perform any terminal operation.",
+    input_schema: json.object([
+      #("type", json.string("object")),
+      #(
+        "properties",
+        json.object([
+          #(
+            "command",
+            json.object([
+              #("type", json.string("string")),
+              #("description", json.string("The bash command to execute.")),
+            ]),
+          ),
+        ]),
+      ),
+      #("required", json.array(["command"], json.string)),
+    ]),
+    execute: fn(input) {
+      let command_decoder = {
+        use command <- decode.field("command", decode.string)
+        decode.success(command)
+      }
+
+      use command <- result.try(
+        json.parse(input, command_decoder)
+        |> result.map_error(fn(_) {
+          "Failed to decode command from input: " <> input
+        }),
+      )
+
+      run_command(command)
     },
   )
 }
