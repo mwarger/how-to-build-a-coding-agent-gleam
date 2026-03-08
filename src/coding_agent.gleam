@@ -127,7 +127,12 @@ pub fn main() -> Nil {
     }
   }
 
-  let tools = [read_file_tool(), list_files_tool(), bash_tool()]
+  let tools = [
+    read_file_tool(),
+    list_files_tool(),
+    bash_tool(),
+    edit_file_tool(),
+  ]
 
   io.println("Chat with Claude (use 'ctrl-c' to quit)")
 
@@ -336,6 +341,94 @@ fn bash_tool() -> ToolDefinition {
       )
 
       run_command(command)
+    },
+  )
+}
+
+fn edit_file_tool() -> ToolDefinition {
+  ToolDefinition(
+    name: "edit_file",
+    description: "Make edits to a text file. Replaces 'old_str' with 'new_str' in the given file. 'old_str' must match exactly once. If the file doesn't exist and old_str is empty, creates the file with new_str.",
+    input_schema: json.object([
+      #("type", json.string("object")),
+      #(
+        "properties",
+        json.object([
+          #(
+            "path",
+            json.object([
+              #("type", json.string("string")),
+              #("description", json.string("The path to the file.")),
+            ]),
+          ),
+          #(
+            "old_str",
+            json.object([
+              #("type", json.string("string")),
+              #(
+                "description",
+                json.string(
+                  "Text to search for — must match exactly once in the file.",
+                ),
+              ),
+            ]),
+          ),
+          #(
+            "new_str",
+            json.object([
+              #("type", json.string("string")),
+              #("description", json.string("Text to replace old_str with.")),
+            ]),
+          ),
+        ]),
+      ),
+      #("required", json.array(["path", "old_str", "new_str"], json.string)),
+    ]),
+    execute: fn(input) {
+      let decoder = {
+        use path <- decode.field("path", decode.string)
+        use old_str <- decode.field("old_str", decode.string)
+        use new_str <- decode.field("new_str", decode.string)
+        decode.success(#(path, old_str, new_str))
+      }
+
+      use #(path, old_str, new_str) <- result.try(
+        json.parse(input, decoder)
+        |> result.map_error(fn(_) { "Failed to decode input: " <> input }),
+      )
+
+      case simplifile.read(path) {
+        Ok(contents) -> {
+          let count =
+            list.length(string.split(contents, old_str)) - 1
+          case count {
+            1 -> {
+              let new_contents =
+                string.replace(contents, old_str, new_str)
+              simplifile.write(path, new_contents)
+              |> result.map(fn(_) { "File updated successfully" })
+              |> result.map_error(fn(_) { "Failed to write file: " <> path })
+            }
+            _ ->
+              Error(
+                "old_str found "
+                <> string.inspect(count)
+                <> " times, must match exactly once",
+              )
+          }
+        }
+        Error(_) -> {
+          case old_str {
+            "" ->
+              simplifile.write(path, new_str)
+              |> result.map(fn(_) { "File created successfully" })
+              |> result.map_error(fn(_) {
+                "Failed to create file: " <> path
+              })
+            _ -> Error("File not found: " <> path)
+          }
+        }
+      }
     },
   )
 }
