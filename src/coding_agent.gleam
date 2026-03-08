@@ -132,6 +132,7 @@ pub fn main() -> Nil {
     list_files_tool(),
     bash_tool(),
     edit_file_tool(),
+    code_search_tool(),
   ]
 
   io.println("Chat with Claude (use 'ctrl-c' to quit)")
@@ -399,12 +400,10 @@ fn edit_file_tool() -> ToolDefinition {
 
       case simplifile.read(path) {
         Ok(contents) -> {
-          let count =
-            list.length(string.split(contents, old_str)) - 1
+          let count = list.length(string.split(contents, old_str)) - 1
           case count {
             1 -> {
-              let new_contents =
-                string.replace(contents, old_str, new_str)
+              let new_contents = string.replace(contents, old_str, new_str)
               simplifile.write(path, new_contents)
               |> result.map(fn(_) { "File updated successfully" })
               |> result.map_error(fn(_) { "Failed to write file: " <> path })
@@ -422,10 +421,77 @@ fn edit_file_tool() -> ToolDefinition {
             "" ->
               simplifile.write(path, new_str)
               |> result.map(fn(_) { "File created successfully" })
-              |> result.map_error(fn(_) {
-                "Failed to create file: " <> path
-              })
+              |> result.map_error(fn(_) { "Failed to create file: " <> path })
             _ -> Error("File not found: " <> path)
+          }
+        }
+      }
+    },
+  )
+}
+
+fn code_search_tool() -> ToolDefinition {
+  ToolDefinition(
+    name: "code_search",
+    description: "Search for a pattern in files using grep. Returns matching lines with file paths and line numbers. Use this to find function definitions, variable usage, or any text pattern in the codebase.",
+    input_schema: json.object([
+      #("type", json.string("object")),
+      #(
+        "properties",
+        json.object([
+          #(
+            "pattern",
+            json.object([
+              #("type", json.string("string")),
+              #(
+                "description",
+                json.string("The search pattern or regex to look for."),
+              ),
+            ]),
+          ),
+          #(
+            "path",
+            json.object([
+              #("type", json.string("string")),
+              #(
+                "description",
+                json.string(
+                  "Optional path to search in. Defaults to current directory.",
+                ),
+              ),
+            ]),
+          ),
+        ]),
+      ),
+      #("required", json.array(["pattern"], json.string)),
+    ]),
+    execute: fn(input) {
+      let pattern_decoder = {
+        use pattern <- decode.field("pattern", decode.string)
+        decode.success(pattern)
+      }
+
+      let path_decoder = {
+        use path <- decode.field("path", decode.string)
+        decode.success(path)
+      }
+
+      use pattern <- result.try(
+        json.parse(input, pattern_decoder)
+        |> result.map_error(fn(_) { "Failed to decode input: " <> input }),
+      )
+
+      let path = case json.parse(input, path_decoder) {
+        Ok(p) -> p
+        Error(_) -> "."
+      }
+
+      case run_command("grep -rn " <> pattern <> " " <> path) {
+        Ok(output) -> Ok(output)
+        Error(output) -> {
+          case output {
+            "" -> Ok("No matches found")
+            _ -> Ok(output)
           }
         }
       }
