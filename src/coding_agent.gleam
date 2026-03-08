@@ -398,8 +398,16 @@ fn edit_file_tool() -> ToolDefinition {
         |> result.map_error(fn(_) { "Failed to decode input: " <> input }),
       )
 
-      case simplifile.read(path) {
-        Ok(contents) -> {
+      case old_str, simplifile.read(path) {
+        "", Error(_) ->
+          simplifile.write(path, new_str)
+          |> result.map(fn(_) { "File created successfully" })
+          |> result.map_error(fn(_) { "Failed to create file: " <> path })
+        "", Ok(contents) ->
+          simplifile.write(path, contents <> new_str)
+          |> result.map(fn(_) { "File updated successfully (appended)" })
+          |> result.map_error(fn(_) { "Failed to write file: " <> path })
+        _, Ok(contents) -> {
           let count = list.length(string.split(contents, old_str)) - 1
           case count {
             1 -> {
@@ -416,18 +424,14 @@ fn edit_file_tool() -> ToolDefinition {
               )
           }
         }
-        Error(_) -> {
-          case old_str {
-            "" ->
-              simplifile.write(path, new_str)
-              |> result.map(fn(_) { "File created successfully" })
-              |> result.map_error(fn(_) { "Failed to create file: " <> path })
-            _ -> Error("File not found: " <> path)
-          }
-        }
+        _, Error(_) -> Error("File not found: " <> path)
       }
     },
   )
+}
+
+fn escape_single_quotes(s: String) -> String {
+  string.replace(s, "'", "'\\''")
 }
 
 fn code_search_tool() -> ToolDefinition {
@@ -486,7 +490,15 @@ fn code_search_tool() -> ToolDefinition {
         Error(_) -> "."
       }
 
-      case run_command("grep -rn " <> pattern <> " " <> path) {
+      case
+        run_command(
+          "grep -rn -- '"
+          <> escape_single_quotes(pattern)
+          <> "' '"
+          <> escape_single_quotes(path)
+          <> "'",
+        )
+      {
         Ok(output) -> Ok(output)
         Error(output) -> {
           case output {
@@ -606,10 +618,7 @@ fn parse_response(body: String) -> Result(ApiResponse, String) {
         use input <- decode.field("input", decode.dynamic)
         decode.success(ToolUseBlock(id, name, dynamic_to_json_string(input)))
       }
-      _ -> {
-        use text <- decode.field("text", decode.string)
-        decode.success(TextBlock(text))
-      }
+      _ -> decode.success(TextBlock(""))
     }
   }
 
@@ -626,10 +635,11 @@ fn parse_response(body: String) -> Result(ApiResponse, String) {
 /// Extract all text content from a response into a single string.
 fn extract_text(response: ApiResponse) -> String {
   response.content
-  |> list.map(fn(block) {
+  |> list.filter_map(fn(block) {
     case block {
-      TextBlock(text) -> text
-      ToolUseBlock(_, _, _) -> ""
+      TextBlock("") -> Error(Nil)
+      TextBlock(text) -> Ok(text)
+      ToolUseBlock(_, _, _) -> Error(Nil)
     }
   })
   |> string.join("\n")
